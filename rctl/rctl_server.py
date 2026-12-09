@@ -2,17 +2,15 @@
 import hmac
 import os
 import re
-import secrets
 import stat
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import uuid
 import zipfile
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import nest_asyncio
@@ -77,7 +75,7 @@ class Task:
         self.stderr_file = open(self.stderr_path, "w+", encoding="utf-8", errors="replace")
 
         marker = "__RCTL_CWD_MARKER__"
-        full_command = f"{command}\nprintf '\n{marker}%s\n' \"$PWD\""
+        full_command = f"{command}\nprintf '\\n{marker}%s\\n' \"$PWD\""
         self.proc = subprocess.Popen(
             full_command,
             shell=True,
@@ -197,7 +195,7 @@ def _safe_extract(zip_ref, dest_dir):
     total_size = 0
     for member in zip_ref.infolist():
         name = member.filename
-        if "\x00" in name or os.path.isabs(name) or re.match(r"^[A-Za-z]:", name):
+        if "\\x00" in name or os.path.isabs(name) or re.match(r"^[A-Za-z]:", name):
             raise ValueError(f"Unsafe path in archive: {name}")
         target = os.path.realpath(os.path.join(dest_real, name))
         if target != dest_real and not target.startswith(dest_real + os.sep):
@@ -249,13 +247,27 @@ async def upload_file(project_name: str, file: UploadFile = File(...)):
 
 
 def start_cloudflare_tunnel():
-    if not CF_TUNNEL_TOKEN:
-        raise RuntimeError("CF_TUNNEL_TOKEN is required; quick public tunnels are disabled")
     cloudflared_bin = ensure_cloudflared_binary()
-    tunnel_cmd = [cloudflared_bin, "tunnel", "run", "--token", CF_TUNNEL_TOKEN]
+    if CF_TUNNEL_TOKEN:
+        tunnel_cmd = [cloudflared_bin, "tunnel", "run", "--token", CF_TUNNEL_TOKEN]
+    else:
+        tunnel_cmd = [cloudflared_bin, "tunnel", "--url", "http://localhost:8000"]
+
     tunnel_log = os.path.join(SERVER_ROOT, "tunnel.log")
     with open(tunnel_log, "w") as log_file:
         subprocess.Popen(tunnel_cmd, stdout=log_file, stderr=log_file)
+
+    if not CF_TUNNEL_TOKEN:
+        time.sleep(5)
+        try:
+            with open(tunnel_log, "r", encoding="utf-8", errors="replace") as log_file:
+                for line in log_file:
+                    match = re.search(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com", line)
+                    if match:
+                        print(f"\\nSERVER IS LIVE! Copy this URL for your local client:\\n{match.group(0)}\\n")
+                        break
+        except OSError:
+            pass
 
 
 def run_api_server():
