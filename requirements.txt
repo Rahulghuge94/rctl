@@ -1,7 +1,6 @@
-requests
-python-secret-storage
-fastapi
-uvicorn
-pydantic
-nest-asyncio
-python-multipart
+requests>=2.32.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.0.0
+nest-asyncio>=1.6.0
+python-multipart>=0.0.9

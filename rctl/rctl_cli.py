@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 
-import sys
-import os
 import io
-import json
-import zipfile
+import os
+import sys
 import time
+import zipfile
+from urllib.parse import urlparse
 
 try:
     import requests
@@ -17,6 +17,18 @@ from rctl.config import load_config
 SERVER_URL = ""
 AUTH_TOKEN = ""
 PROJECT_NAME = ""
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+def validate_server_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("PUBLIC_URL must be an HTTP or HTTPS URL")
+    if parsed.username or parsed.password:
+        raise ValueError("PUBLIC_URL must not contain embedded credentials")
+    if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Refusing plaintext HTTP for a remote PUBLIC_URL")
+    return url.rstrip("/")
 
 
 def main():
@@ -25,234 +37,163 @@ def main():
     config = load_config()
     SERVER_URL = config.get("SERVER_URL", "")
     AUTH_TOKEN = config.get("AUTH_TOKEN", "")
-    PROJECT_NAME = config.get("PROJECT_NAME", "rctl_project")
+    PROJECT_NAME = config.get("PROJECT_NAME", "")
 
-    if not SERVER_URL or SERVER_URL == "https://your-tunnel-url.trycloudflare.com":
-        print("Error: PUBLIC_URL is not set in your .env file.")
-        print("Please create a .env file containing: PUBLIC_URL=https://your-tunnel-url.trycloudflare.com")
+    if not SERVER_URL:
+        print("Error: PUBLIC_URL is not set.")
+        sys.exit(1)
+    try:
+        SERVER_URL = validate_server_url(SERVER_URL)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
+
+    if not AUTH_TOKEN:
+        print("Error: AUTH_TOKEN is required.")
         sys.exit(1)
 
     if not PROJECT_NAME:
-        print("Error: PROJECT_NAME is not set in your .env file.")
-        print("Please create a .env file containing: PROJECT_NAME=your_project_name")
+        print("Error: PROJECT_NAME is required.")
         sys.exit(1)
 
     if requests is None:
         print("Error: The 'requests' package is required but is not installed.")
         sys.exit(1)
 
-    endpoint = f"{SERVER_URL.rstrip('/')}/exec"
-
+    endpoint = f"{SERVER_URL}/exec"
     if len(sys.argv) > 1:
         full_command = " ".join(sys.argv[1:])
         if full_command.lower() == "sync":
-            sync_repository()
-            sys.exit(0)
+            sys.exit(0 if sync_repository() else 1)
         task_id = send_command(full_command, endpoint)
         if task_id:
             result = poll_task(task_id, SERVER_URL)
             if result:
                 sys.exit(result["exit_code"])
         sys.exit(1)
-    else:
-        start_interactive_shell()
+    start_interactive_shell()
 
 
 def send_command(command: str, endpoint: str):
     try:
-        headers = {}
-        if AUTH_TOKEN:
-            headers["X-Auth-Token"] = AUTH_TOKEN
-        response = requests.post(endpoint, json={"command": command}, headers=headers, timeout=10)
+        response = requests.post(
+            endpoint,
+            json={"command": command},
+            headers={"X-Auth-Token": AUTH_TOKEN},
+            timeout=10,
+        )
         if response.status_code == 200:
-            res = response.json()
-            if "error" in res:
-                print(f"Error: {res['error']}")
-                return None
-            return res.get("task_id")
+            result = response.json()
+            return result.get("task_id")
         print(f"\n[Client Error] Server status: {response.status_code}")
         return None
-    except requests.exceptions.RequestException as e:
-        print(f"\n[Client Error] Connection failed: {e}")
+    except requests.exceptions.RequestException as exc:
+        print(f"\n[Client Error] Connection failed: {exc}")
         return None
 
 
 def poll_task(task_id: str, server_url: str):
-    status_url = f"{server_url.rstrip('/')}/task/{task_id}"
-    headers = {}
-    if AUTH_TOKEN:
-        headers["X-Auth-Token"] = AUTH_TOKEN
-
-    current_cwd = ""
+    status_url = f"{server_url}/task/{task_id}"
     while True:
         try:
-            response = requests.get(status_url, headers=headers, timeout=10)
+            response = requests.get(
+                status_url,
+                headers={"X-Auth-Token": AUTH_TOKEN},
+                timeout=10,
+            )
             if response.status_code == 200:
                 data = response.json()
-                if "error" in data:
-                    print(f"Error: {data['error']}")
-                    return None
-
                 if data.get("stdout"):
                     print(data["stdout"], end="", flush=True)
                 if data.get("stderr"):
                     print(data["stderr"], file=sys.stderr, end="", flush=True)
-
                 if data.get("completed"):
                     return {
                         "exit_code": data.get("exit_code", 1),
-                        "cwd": data.get("cwd", current_cwd)
+                        "cwd": data.get("cwd", ""),
                     }
             else:
                 print(f"\n[Client Error] Polling failed: {response.status_code}")
                 return None
-        except Exception as e:
-            print(f"\n[Client Error] Connection lost: {e}")
+        except Exception as exc:
+            print(f"\n[Client Error] Connection lost: {exc}")
             return None
         time.sleep(0.5)
 
+
 def sync_repository():
     print("Syncing local repository with remote server...")
-
     zip_buffer = io.BytesIO()
-
-    # Directories excluded at any depth
-    exclude_dirs = {
-        "node_packages",
-        "node_package",
-        "node_modules",
-        ".git",
-        "__pycache__",
-        ".venv",
-        "venv",
-    }
-
-    # Files excluded by filename
-    exclude_files = {
-        ".DS_Store",
-    }
+    exclude_dirs = {"node_modules", ".git", "__pycache__", ".venv", "venv"}
+    exclude_files = {".DS_Store", ".env", "*.pem", "*.key"}
 
     try:
-        with zipfile.ZipFile(
-            zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED
-        ) as zipf:
-
-            for root, dirs, files in os.walk("."):
-                # Prevent traversal into excluded directories
-                dirs[:] = sorted(
-                    d for d in dirs
-                    if d not in exclude_dirs
-                )
-
+        with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zipf:
+            for root, dirs, files in os.walk(".", followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
                 for filename in sorted(files):
-                    if filename in exclude_files:
+                    if filename in exclude_files or filename.endswith((".pem", ".key")):
                         continue
-
                     full_path = os.path.join(root, filename)
+                    if os.path.islink(full_path) or not os.path.isfile(full_path):
+                        continue
                     rel_path = os.path.relpath(full_path, ".")
-
-                    # Use consistent ZIP paths across operating systems
                     archive_path = rel_path.replace(os.sep, "/")
+                    if os.path.getsize(full_path) > MAX_UPLOAD_BYTES:
+                        print(f"Skipping large file {full_path}")
+                        continue
+                    zipf.write(full_path, archive_path)
 
-                    try:
-                        if os.path.isfile(full_path):
-                            zipf.write(full_path, archive_path)
-                    except OSError as e:
-                        print(f"Skipping file {full_path}: {e}")
-
-        # Rewind the buffer before uploading
         zip_buffer.seek(0)
+        if zip_buffer.getbuffer().nbytes > MAX_UPLOAD_BYTES:
+            print("Archive exceeds the upload size limit")
+            return False
 
-        upload_url = f"{SERVER_URL.rstrip('/')}/upload"
-        if PROJECT_NAME:
-            upload_url = f"{SERVER_URL.rstrip('/')}/upload/{PROJECT_NAME}"
-            
-        headers = {}
-        if AUTH_TOKEN:
-            headers["X-Auth-Token"] = AUTH_TOKEN
-
+        upload_url = f"{SERVER_URL}/upload/{PROJECT_NAME}"
         with requests.post(
             upload_url,
-            files={
-                "file": (
-                    "repo.zip",
-                    zip_buffer,
-                    "application/zip",
-                )
-            },
-            headers=headers,
-            timeout=20,
+            files={"file": ("repo.zip", zip_buffer, "application/zip")},
+            headers={"X-Auth-Token": AUTH_TOKEN},
+            timeout=30,
         ) as response:
-
             if response.status_code != 200:
-                print(
-                    f"Sync failed: HTTP {response.status_code} "
-                    f"- {response.text[:500]}"
-                )
+                print(f"Sync failed: HTTP {response.status_code}")
                 return False
-
-            try:
-                result = response.json()
-            except ValueError:
-                print("Sync failed: Server returned invalid JSON.")
-                return False
-
+            result = response.json()
             if result.get("status") == "success":
                 print("Sync successful! Repository updated on server.")
                 return True
-
-            print(
-                "Sync failed: "
-                f"{result.get('message', 'Unknown server error')}"
-            )
+            print(f"Sync failed: {result.get('message', 'Unknown server error')}")
             return False
-
-    except requests.RequestException as e:
-        print(f"Connection failed during sync: {e}")
-    except (OSError, zipfile.BadZipFile, RuntimeError) as e:
-        print(f"Failed to prepare repository archive: {e}")
-    except Exception as e:
-        print(f"Unexpected error during sync: {e}")
-
+    except requests.RequestException as exc:
+        print(f"Connection failed during sync: {exc}")
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        print(f"Failed to prepare repository archive: {exc}")
     return False
 
+
 def start_interactive_shell():
-    endpoint = f"{SERVER_URL.rstrip('/')}/exec"
-    current_cwd = ""
-
+    endpoint = f"{SERVER_URL}/exec"
     print("=== Connected to Remote Interactive Shell ===")
-    print("Special Commands:")
-    print("  sync   - Sync local repository files to server")
-    print("  exit   - Close shell session")
-    print("  clear  - Clear terminal screen\n")
-
     while True:
         try:
-            prompt = f"\033[1;32mremote\033[0m:\033[1;34m{current_cwd}\033[0m$ "
-            command = input(prompt).strip()
-
+            command = input("rctl> ").strip()
             if not command:
                 continue
-            if command.lower() in ["exit", "quit"]:
-                print("Closing session.")
-                break
+            if command.lower() in {"exit", "quit"}:
+                return
             if command.lower() == "clear":
                 print("\033[H\033[2J", end="")
                 continue
             if command.lower() == "sync":
                 sync_repository()
                 continue
-
             task_id = send_command(command, endpoint)
-
             if task_id:
-                result = poll_task(task_id, SERVER_URL)
-                if result:
-                    current_cwd = result.get("cwd", current_cwd)
-
+                poll_task(task_id, SERVER_URL)
         except (KeyboardInterrupt, EOFError):
             print("\nClosing session.")
-            break
+            return
 
 
 if __name__ == "__main__":
