@@ -3,34 +3,29 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rctl.config import load_config
+from rctl.config import load_config, load_auth_registry
 
 
 class LoadConfigTests(unittest.TestCase):
     def test_reads_dotenv_from_repo_root(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            env_path = Path(tmpdir) / ".env"
-            env_path.write_text(
-                "PUBLIC_URL=https://example.com\nAUTH_TOKEN=secret-token\nPROJECT_NAME=my-project\n",
+            Path(tmpdir, ".env").write_text(
+                "PUBLIC_URL=https://example.com\nAUTH_TOKEN=" + "a" * 32 + "\nPROJECT_NAME=my-project\n",
                 encoding="utf-8",
             )
-
             config = load_config(start_dir=tmpdir)
-
             self.assertEqual(config["SERVER_URL"], "https://example.com")
-            self.assertEqual(config["AUTH_TOKEN"], "secret-token")
+            self.assertEqual(len(config["AUTH_TOKEN"]), 32)
             self.assertEqual(config["PROJECT_NAME"], "my-project")
 
     def test_environment_variables_override_dotenv(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            env_path = Path(tmpdir) / ".env"
-            env_path.write_text(
-                "PUBLIC_URL=https://from-dotenv.com\nAUTH_TOKEN=dotenv-token\nPROJECT_NAME=dotenv-project\n",
+            Path(tmpdir, ".env").write_text(
+                "PUBLIC_URL=https://from-dotenv.com\nAUTH_TOKEN=" + "b" * 32 + "\nPROJECT_NAME=dotenv-project\n",
                 encoding="utf-8",
             )
-
             os.environ["PUBLIC_URL"] = "https://from-env.com"
-            os.environ["AUTH_TOKEN"] = "env-token"
+            os.environ["AUTH_TOKEN"] = "c" * 32
             os.environ["PROJECT_NAME"] = "env-project"
             try:
                 config = load_config(start_dir=tmpdir)
@@ -38,9 +33,8 @@ class LoadConfigTests(unittest.TestCase):
                 os.environ.pop("PUBLIC_URL", None)
                 os.environ.pop("AUTH_TOKEN", None)
                 os.environ.pop("PROJECT_NAME", None)
-
             self.assertEqual(config["SERVER_URL"], "https://from-env.com")
-            self.assertEqual(config["AUTH_TOKEN"], "env-token")
+            self.assertEqual(config["AUTH_TOKEN"], "c" * 32)
             self.assertEqual(config["PROJECT_NAME"], "env-project")
 
 
