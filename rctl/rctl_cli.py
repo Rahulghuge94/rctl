@@ -124,15 +124,27 @@ def poll_task(task_id: str, server_url: str):
 def sync_repository():
     print("Syncing local repository with remote server...")
     zip_buffer = io.BytesIO()
-    exclude_dirs = {"node_modules", ".git", "__pycache__", ".venv", "venv"}
-    exclude_files = {".DS_Store", ".env", "*.pem", "*.key"}
+    exclude_dirs = {
+        ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules",
+        "__pycache__", ".idea", ".vscode", "dist", "build", "coverage",
+    }
+    secret_names = {
+        ".env", ".env.local", ".env.development", ".env.test", ".env.production",
+        "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", "credentials", "credentials.json",
+    }
 
     try:
         with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zipf:
             for root, dirs, files in os.walk(".", followlinks=False):
                 dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
                 for filename in sorted(files):
-                    if filename in exclude_files or filename.endswith((".pem", ".key")):
+                    lower_name = filename.lower()
+                    if (
+                        filename in secret_names
+                        or lower_name.startswith(".env.")
+                        or lower_name.endswith((".pem", ".key", ".p12", ".pfx"))
+                        or lower_name.endswith((".keystore", ".jks"))
+                    ):
                         continue
                     full_path = os.path.join(root, filename)
                     if os.path.islink(full_path) or not os.path.isfile(full_path):
