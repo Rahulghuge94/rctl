@@ -1186,6 +1186,7 @@ def setup_mcp_server():
         get_logs_fn=_get_logs,
         upload_file_fn=_write_server_file_bytes,
         download_file_fn=_read_server_file_bytes,
+        auth_token=AUTH_TOKEN,
     )
     if result is None:
         _mcp_enabled = False

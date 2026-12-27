@@ -5,11 +5,18 @@ import base64
 import binascii
 import hashlib
 import hmac
+import json
+import os
 import re
 import secrets
+import stat
+import sys
+import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 from urllib.parse import urlencode, urlparse
 
@@ -30,13 +37,18 @@ REQUIRED_MCP_VARS = (
 )
 
 MAX_CLIENTS = 128
+MAX_CLIENT_ID_LENGTH = 2048
 MAX_PENDING_AUTH = 256
 MAX_AUTH_CODES = 256
 MAX_TOKENS = 512
+MAX_REVOKED_PAIRS = 4096
+MAX_STATE_FILE_BYTES = 1024 * 1024
 PENDING_AUTH_TTL_SECONDS = 300
 AUTH_CODE_TTL_SECONDS = 120
 ACCESS_TOKEN_TTL_SECONDS = 3600
-REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 3600
+REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
+_STATELESS_CLIENT_PREFIX = "rctl_c1."
+_DEFAULT_STATE_FILENAME = "mcp_oauth.json"
 MAX_COMMAND_LENGTH = 131_072
 MAX_MCP_FILE_BYTES = 5 * 1024 * 1024
 MAX_MCP_REQUEST_BODY_SIZE = 10 * 1024 * 1024
@@ -50,6 +62,72 @@ _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    padding = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+
+
+def _hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    okm = b""
+    counter = 1
+    prev = b""
+    while len(okm) < length:
+        prev = hmac.new(prk, prev + info + bytes([counter]), hashlib.sha256).digest()
+        okm += prev
+        counter += 1
+    return okm[:length]
+
+
+def _derive_signing_keys(
+    oauth_secret: str, google_client_secret: str, auth_token: str
+) -> tuple[bytes, bytes, bytes]:
+    if oauth_secret:
+        ikm = oauth_secret.encode("utf-8")
+    else:
+        ikm = (google_client_secret + "\x00" + auth_token).encode("utf-8")
+    salt = b"rctl-mcp-oauth-v1"
+    token_key = _hkdf_sha256(ikm, salt, b"rctl-mcp-jwt-tokens")
+    client_id_key = _hkdf_sha256(ikm, salt, b"rctl-mcp-client-id")
+    client_secret_key = _hkdf_sha256(ikm, salt, b"rctl-mcp-client-secret")
+    return (token_key, client_id_key, client_secret_key)
+
+
+def _derive_client_secret(client_secret_key: bytes, client_id: str) -> str:
+    return hmac.new(client_secret_key, client_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _resolve_state_file_path(raw_path: str) -> Optional[Path]:
+    raw = (raw_path or "").strip()
+    if not raw:
+        return None
+    if (
+        (raw == "/content/drive" or raw.startswith("/content/drive/"))
+        and sys.platform != "win32"
+        and not os.path.ismount("/content/drive")
+    ):
+        print(
+            "Warning: Google Drive is not mounted at /content/drive; "
+            "skipping MCP_STATE_PATH persistence for this session and using stateless OAuth.",
+            file=sys.stderr,
+        )
+        return None
+    path = Path(raw).expanduser()
+    if raw.endswith(("/", "\\")) or (path.exists() and path.is_dir()):
+        path = path / _DEFAULT_STATE_FILENAME
+    if path.is_symlink():
+        print(
+            "Warning: refusing to use symlinked MCP_STATE_PATH; using stateless OAuth only.",
+            file=sys.stderr,
+        )
+        return None
+    return path
 
 
 def _is_valid_uuid(value: str) -> bool:
@@ -192,6 +270,7 @@ def build_mcp_app(
     get_logs_fn: Optional[Callable[[str, int], Dict[str, Any]]] = None,
     upload_file_fn: Optional[Callable[[str, bytes], tuple[str, int]]] = None,
     download_file_fn: Optional[Callable[[str, int], tuple[str, bytes]]] = None,
+    auth_token: str = "",
     jwks_client: Optional[Any] = None,
     token_exchange_fn: Optional[Callable[[str], Awaitable[str]]] = None,
 ) -> Optional[tuple[Any, list[str]]]:
@@ -214,6 +293,11 @@ def build_mcp_app(
 
     google_client_id = mcp_config["GOOGLE_OAUTH_CLIENT_ID"].strip()
     google_client_secret = mcp_config["GOOGLE_OAUTH_CLIENT_SECRET"].strip()
+    oauth_secret = (mcp_config.get("MCP_OAUTH_SECRET") or "").strip()
+    state_file_path = _resolve_state_file_path(mcp_config.get("MCP_STATE_PATH", ""))
+    token_key, client_id_key, client_secret_key = _derive_signing_keys(
+        oauth_secret, google_client_secret, auth_token
+    )
     resource_url = f"{public_url}{MCP_PATH}"
     callback_url = f"{public_url}{GOOGLE_CALLBACK_PATH}"
 
@@ -239,6 +323,7 @@ def build_mcp_app(
         from mcp.server.mcpserver import MCPServer
         from mcp.server.mcpserver.exceptions import ToolError
         from mcp.server.transport_security import TransportSecuritySettings
+        from mcp.shared.auth import OAuthClientInformationFull
         from pydantic import AnyHttpUrl
         from starlette.requests import Request
         from starlette.responses import PlainTextResponse, RedirectResponse, Response
@@ -276,29 +361,261 @@ def build_mcp_app(
 
     exchange_google_code = token_exchange_fn or _default_exchange_google_code
 
+    def _encode_stateless_client_id(client_info: Any) -> str:
+        payload = {
+            "r": [str(uri) for uri in (client_info.redirect_uris or [])],
+            "g": list(client_info.grant_types or ["authorization_code"]),
+            "t": list(client_info.response_types or ["code"]),
+            "a": client_info.token_endpoint_auth_method or "client_secret_post",
+            "s": client_info.scope or MCP_SCOPE,
+            "i": int(client_info.client_id_issued_at or int(time.time())),
+            "n": secrets.token_hex(8),
+        }
+        raw_payload = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        encoded = _b64url_encode(raw_payload)
+        sig = hmac.new(client_id_key, encoded.encode("ascii"), hashlib.sha256).digest()
+        return f"{_STATELESS_CLIENT_PREFIX}{encoded}.{_b64url_encode(sig)}"
+
+    def _decode_stateless_client_id(raw_client_id: str) -> Optional[Any]:
+        if (
+            not isinstance(raw_client_id, str)
+            or not raw_client_id.startswith(_STATELESS_CLIENT_PREFIX)
+            or len(raw_client_id) > MAX_CLIENT_ID_LENGTH
+        ):
+            return None
+        parts = raw_client_id.split(".")
+        if len(parts) != 3:
+            return None
+        _, encoded, sig_b64 = parts
+        expected_sig = _b64url_encode(
+            hmac.new(client_id_key, encoded.encode("ascii"), hashlib.sha256).digest()
+        )
+        if not hmac.compare_digest(sig_b64, expected_sig):
+            return None
+        try:
+            payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        redirect_uris = payload.get("r")
+        if (
+            not isinstance(redirect_uris, list)
+            or not redirect_uris
+            or not all(isinstance(u, str) and _validate_client_redirect_uri(u) for u in redirect_uris)
+        ):
+            return None
+        grant_types = payload.get("g")
+        if (
+            not isinstance(grant_types, list)
+            or not grant_types
+            or not set(grant_types).issubset({"authorization_code", "refresh_token"})
+        ):
+            return None
+        auth_method = payload.get("a")
+        if auth_method not in {"none", "client_secret_post", "client_secret_basic"}:
+            return None
+        scope = payload.get("s", MCP_SCOPE)
+        if not isinstance(scope, str) or not set(scope.split()).issubset({MCP_SCOPE}):
+            return None
+        response_types = payload.get("t", ["code"])
+        if not isinstance(response_types, list) or "code" not in response_types:
+            return None
+        issued_at = payload.get("i")
+        if not isinstance(issued_at, int):
+            return None
+        client_secret = (
+            _derive_client_secret(client_secret_key, raw_client_id)
+            if auth_method != "none"
+            else None
+        )
+        try:
+            return OAuthClientInformationFull.model_validate(
+                {
+                    "client_id": raw_client_id,
+                    "client_secret": client_secret,
+                    "client_id_issued_at": issued_at,
+                    "client_secret_expires_at": 0 if client_secret is not None else None,
+                    "redirect_uris": redirect_uris,
+                    "grant_types": grant_types,
+                    "response_types": response_types,
+                    "token_endpoint_auth_method": auth_method,
+                    "scope": scope,
+                }
+            )
+        except Exception:
+            return None
+
     class GoogleOAuthMCPProvider:
         def __init__(self) -> None:
+            self._state_lock = threading.Lock()
             self._clients: dict[str, Any] = {}
             self._pending_auth: dict[str, _PendingAuth] = {}
             self._auth_codes: dict[str, _StoredAuthCode] = {}
-            self._access_tokens: dict[str, _StoredAccessToken] = {}
-            self._refresh_tokens: dict[str, _StoredRefreshToken] = {}
-            self._pairs: dict[str, tuple[str, str]] = {}
+            self._revoked_pairs: dict[str, int] = {}
+            self._load_state()
+
+        def _load_state(self) -> None:
+            if state_file_path is None:
+                return
+            try:
+                if state_file_path.is_symlink() or not state_file_path.exists():
+                    return
+                st = os.lstat(state_file_path)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_STATE_FILE_BYTES:
+                    print(
+                        "Warning: ignoring invalid MCP_STATE_PATH file; using stateless OAuth only.",
+                        file=sys.stderr,
+                    )
+                    return
+                raw = json.loads(state_file_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                print(
+                    f"Warning: failed to load MCP OAuth state ({type(exc).__name__}); continuing stateless.",
+                    file=sys.stderr,
+                )
+                return
+            if not isinstance(raw, dict):
+                return
+
+            now = int(time.time())
+            raw_revoked = raw.get("revoked_pairs", {})
+            if isinstance(raw_revoked, dict):
+                for pair_id, exp in raw_revoked.items():
+                    if isinstance(pair_id, str) and isinstance(exp, int) and exp > now:
+                        self._revoked_pairs[pair_id] = exp
+
+            raw_clients = raw.get("clients", {})
+            if isinstance(raw_clients, dict):
+                for cid, data in raw_clients.items():
+                    if len(self._clients) >= MAX_CLIENTS:
+                        break
+                    if not isinstance(cid, str) or not isinstance(data, dict):
+                        continue
+                    try:
+                        info = OAuthClientInformationFull.model_validate(data)
+                        if info.redirect_uris and all(
+                            _validate_client_redirect_uri(str(u)) for u in info.redirect_uris
+                        ):
+                            self._clients[cid] = info
+                    except Exception:
+                        continue
+
+        def _save_state(self) -> None:
+            if state_file_path is None:
+                return
+            if state_file_path.is_symlink():
+                return
+            now = int(time.time())
+            with self._state_lock:
+                self._revoked_pairs = {
+                    k: v for k, v in self._revoked_pairs.items() if v > now
+                }
+                if len(self._revoked_pairs) > MAX_REVOKED_PAIRS:
+                    keep = sorted(
+                        self._revoked_pairs.items(), key=lambda item: item[1], reverse=True
+                    )[:MAX_REVOKED_PAIRS]
+                    self._revoked_pairs = dict(keep)
+                payload = {
+                    "version": 1,
+                    "clients": {
+                        cid: info.model_dump(mode="json", exclude_none=True)
+                        for cid, info in list(self._clients.items())[-MAX_CLIENTS:]
+                    },
+                    "revoked_pairs": self._revoked_pairs,
+                }
+                tmp_path = None
+                try:
+                    os.makedirs(state_file_path.parent, mode=0o700, exist_ok=True)
+                    if state_file_path.is_symlink():
+                        return
+                    fd, tmp_path = tempfile.mkstemp(
+                        prefix=".rctl_mcp_", dir=str(state_file_path.parent)
+                    )
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(payload, fh, separators=(",", ":"))
+                    os.replace(tmp_path, state_file_path)
+                    tmp_path = None
+                except OSError as exc:
+                    print(
+                        f"Warning: failed to persist MCP OAuth state ({type(exc).__name__}).",
+                        file=sys.stderr,
+                    )
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
 
         def _prune(self, now: float) -> None:
             for key in [k for k, v in self._pending_auth.items() if v.expires_at <= now]:
                 self._pending_auth.pop(key, None)
             for key in [k for k, v in self._auth_codes.items() if v.expires_at <= now]:
                 self._auth_codes.pop(key, None)
-            expired_pairs: set[str] = set()
-            for key in [k for k, v in self._access_tokens.items() if v.expires_at <= now]:
-                expired_pairs.add(self._access_tokens.pop(key).pair_id)
-            for key in [k for k, v in self._refresh_tokens.items() if v.expires_at <= now]:
-                expired_pairs.add(self._refresh_tokens.pop(key).pair_id)
-            for pair_id in expired_pairs:
-                acc_h, ref_h = self._pairs.get(pair_id, ("", ""))
-                if acc_h not in self._access_tokens and ref_h not in self._refresh_tokens:
-                    self._pairs.pop(pair_id, None)
+            now_int = int(now)
+            for pair_id in [k for k, exp in self._revoked_pairs.items() if exp <= now_int]:
+                self._revoked_pairs.pop(pair_id, None)
+
+        def _sign_token(
+            self,
+            *,
+            token_type: str,
+            client_id_val: str,
+            scopes: list[str],
+            resource: str,
+            subject: str,
+            pair_id: str,
+            ttl_seconds: int,
+            now: int,
+        ) -> str:
+            claims = {
+                "iss": public_url,
+                "aud": resource,
+                "sub": subject,
+                "cid": client_id_val,
+                "scp": list(scopes),
+                "typ": token_type,
+                "pair": pair_id,
+                "jti": secrets.token_hex(16),
+                "iat": now,
+                "exp": now + ttl_seconds,
+            }
+            return jwt.encode(claims, token_key, algorithm="HS256")
+
+        def _verify_token(self, raw_token: str, expected_type: str) -> Optional[Dict[str, Any]]:
+            if not isinstance(raw_token, str) or not raw_token:
+                return None
+            try:
+                claims = jwt.decode(
+                    raw_token,
+                    token_key,
+                    algorithms=["HS256"],
+                    audience=resource_url,
+                    issuer=public_url,
+                    options={"require": ["exp", "iat", "sub", "cid", "scp", "typ", "pair", "jti"]},
+                )
+            except Exception:
+                return None
+            if claims.get("typ") != expected_type:
+                return None
+            subject = claims.get("sub")
+            if not isinstance(subject, str) or subject.strip().lower() not in allowed_emails:
+                return None
+            scopes = claims.get("scp")
+            if (
+                not isinstance(scopes, list)
+                or not scopes
+                or not all(isinstance(s, str) for s in scopes)
+                or not set(scopes).issubset({MCP_SCOPE})
+            ):
+                return None
+            pair_id = claims.get("pair")
+            if not isinstance(pair_id, str) or pair_id in self._revoked_pairs:
+                return None
+            return claims
 
         def _issue_pair(
             self,
@@ -309,54 +626,58 @@ def build_mcp_app(
             subject: str,
         ) -> OAuthToken:
             now = int(time.time())
-            raw_access = secrets.token_urlsafe(32)
-            raw_refresh = secrets.token_urlsafe(32)
-            access_hash = _hash_token(raw_access)
-            refresh_hash = _hash_token(raw_refresh)
             pair_id = secrets.token_hex(16)
-
-            self._access_tokens[access_hash] = _StoredAccessToken(
-                client_id=client_id_val,
-                scopes=list(scopes),
-                expires_at=now + ACCESS_TOKEN_TTL_SECONDS,
+            access_token = self._sign_token(
+                token_type="access",
+                client_id_val=client_id_val,
+                scopes=scopes,
                 resource=resource,
                 subject=subject,
                 pair_id=pair_id,
+                ttl_seconds=ACCESS_TOKEN_TTL_SECONDS,
+                now=now,
             )
-            self._refresh_tokens[refresh_hash] = _StoredRefreshToken(
-                client_id=client_id_val,
-                scopes=list(scopes),
-                expires_at=now + REFRESH_TOKEN_TTL_SECONDS,
-                subject=subject,
+            refresh_token = self._sign_token(
+                token_type="refresh",
+                client_id_val=client_id_val,
+                scopes=scopes,
                 resource=resource,
+                subject=subject,
                 pair_id=pair_id,
+                ttl_seconds=REFRESH_TOKEN_TTL_SECONDS,
+                now=now,
             )
-            self._pairs[pair_id] = (access_hash, refresh_hash)
             return OAuthToken(
-                access_token=raw_access,
+                access_token=access_token,
                 token_type="Bearer",
                 expires_in=ACCESS_TOKEN_TTL_SECONDS,
                 scope=" ".join(scopes),
-                refresh_token=raw_refresh,
+                refresh_token=refresh_token,
             )
 
-        def _revoke_pair(self, pair_id: str) -> None:
-            pair = self._pairs.pop(pair_id, None)
-            if pair is None:
+        def _revoke_pair(self, pair_id: str, expires_at: Optional[int] = None) -> None:
+            if not pair_id:
                 return
-            access_hash, refresh_hash = pair
-            self._access_tokens.pop(access_hash, None)
-            self._refresh_tokens.pop(refresh_hash, None)
+            now = int(time.time())
+            exp = max(int(expires_at or 0), now + REFRESH_TOKEN_TTL_SECONDS)
+            self._revoked_pairs[pair_id] = exp
+            if len(self._revoked_pairs) > MAX_REVOKED_PAIRS:
+                keep = sorted(
+                    self._revoked_pairs.items(), key=lambda item: item[1], reverse=True
+                )[:MAX_REVOKED_PAIRS]
+                self._revoked_pairs = dict(keep)
+            self._save_state()
 
         async def get_client(self, client_id: str) -> Any:
-            return self._clients.get(client_id)
+            cached = self._clients.get(client_id)
+            if cached is not None:
+                return cached
+            decoded = _decode_stateless_client_id(client_id)
+            if decoded is not None:
+                return decoded
+            return None
 
         async def register_client(self, client_info: Any) -> None:
-            if len(self._clients) >= MAX_CLIENTS and client_info.client_id not in self._clients:
-                raise RegistrationError(
-                    error="invalid_client_metadata",
-                    error_description="Maximum number of registered clients reached",
-                )
             redirect_uris = client_info.redirect_uris or []
             if not redirect_uris or not all(
                 _validate_client_redirect_uri(str(uri)) for uri in redirect_uris
@@ -378,7 +699,26 @@ def build_mcp_app(
                         error="invalid_client_metadata",
                         error_description="Requested scope is not supported",
                     )
-            self._clients[client_info.client_id] = client_info
+
+            signed_client_id = _encode_stateless_client_id(client_info)
+            if len(signed_client_id) > MAX_CLIENT_ID_LENGTH:
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description="Client registration metadata is too large",
+                )
+            client_info.client_id = signed_client_id
+            if client_info.token_endpoint_auth_method != "none":
+                client_info.client_secret = _derive_client_secret(
+                    client_secret_key, signed_client_id
+                )
+                client_info.client_secret_expires_at = 0
+
+            if state_file_path is not None:
+                if len(self._clients) >= MAX_CLIENTS:
+                    oldest_key = next(iter(self._clients))
+                    self._clients.pop(oldest_key, None)
+                self._clients[signed_client_id] = client_info
+                self._save_state()
 
         async def authorize(self, client: Any, params: AuthorizationParams) -> str:
             now = time.time()
@@ -514,11 +854,6 @@ def build_mcp_app(
                     error="invalid_grant",
                     error_description="Invalid or expired authorization code",
                 )
-            if len(self._access_tokens) >= MAX_TOKENS:
-                raise TokenError(
-                    error="invalid_grant",
-                    error_description="Maximum active sessions reached",
-                )
             return self._issue_pair(
                 client_id_val=record.client_id,
                 scopes=record.scopes,
@@ -527,17 +862,15 @@ def build_mcp_app(
             )
 
         async def load_refresh_token(self, client: Any, refresh_token: str) -> Any:
-            record = self._refresh_tokens.get(_hash_token(refresh_token))
-            if record is None or record.expires_at <= time.time():
-                return None
-            if record.client_id != client.client_id:
+            claims = self._verify_token(refresh_token, "refresh")
+            if claims is None or claims["cid"] != client.client_id:
                 return None
             return RefreshToken(
                 token=refresh_token,
-                client_id=record.client_id,
-                scopes=list(record.scopes),
-                expires_at=record.expires_at,
-                subject=record.subject,
+                client_id=claims["cid"],
+                scopes=list(claims["scp"]),
+                expires_at=int(claims["exp"]),
+                subject=claims["sub"],
             )
 
         async def exchange_refresh_token(
@@ -545,57 +878,49 @@ def build_mcp_app(
         ) -> OAuthToken:
             now = time.time()
             self._prune(now)
-            record = self._refresh_tokens.pop(_hash_token(refresh_token.token), None)
-            if record is None or record.expires_at <= now or record.client_id != client.client_id:
+            claims = self._verify_token(refresh_token.token, "refresh")
+            if claims is None or claims["cid"] != client.client_id:
                 raise TokenError(
                     error="invalid_grant",
                     error_description="Invalid or expired refresh token",
                 )
-            granted_scopes = list(scopes) if scopes else list(record.scopes)
-            if not set(granted_scopes).issubset(set(record.scopes)):
-                self._revoke_pair(record.pair_id)
+            granted_scopes = list(scopes) if scopes else list(claims["scp"])
+            if not set(granted_scopes).issubset(set(claims["scp"])):
+                self._revoke_pair(claims["pair"], int(claims["exp"]))
                 raise TokenError(
                     error="invalid_scope",
                     error_description="Requested scope exceeds original grant",
                 )
-            self._revoke_pair(record.pair_id)
+            self._revoke_pair(claims["pair"], int(claims["exp"]))
             return self._issue_pair(
-                client_id_val=record.client_id,
+                client_id_val=claims["cid"],
                 scopes=granted_scopes,
-                resource=record.resource,
-                subject=record.subject,
+                resource=str(claims["aud"]),
+                subject=claims["sub"],
             )
 
         async def load_access_token(self, token: str) -> Any:
-            now = time.time()
-            token_hash = _hash_token(token)
-            record = self._access_tokens.get(token_hash)
-            if record is None:
-                return None
-            if record.expires_at <= now:
-                self._revoke_pair(record.pair_id)
+            claims = self._verify_token(token, "access")
+            if claims is None:
                 return None
             return AccessToken(
                 token=token,
-                client_id=record.client_id,
-                scopes=list(record.scopes),
-                expires_at=record.expires_at,
-                resource=record.resource,
-                subject=record.subject,
+                client_id=claims["cid"],
+                scopes=list(claims["scp"]),
+                expires_at=int(claims["exp"]),
+                resource=str(claims["aud"]),
+                subject=claims["sub"],
             )
 
         async def revoke_token(self, token: Any) -> None:
             raw = getattr(token, "token", "")
             if not raw:
                 return
-            token_hash = _hash_token(raw)
-            acc = self._access_tokens.get(token_hash)
-            if acc is not None:
-                self._revoke_pair(acc.pair_id)
-                return
-            ref = self._refresh_tokens.get(token_hash)
-            if ref is not None:
-                self._revoke_pair(ref.pair_id)
+            for kind in ("access", "refresh"):
+                claims = self._verify_token(raw, kind)
+                if claims is not None:
+                    self._revoke_pair(claims["pair"], int(claims["exp"]))
+                    return
 
     provider = GoogleOAuthMCPProvider()
     auth_settings = AuthSettings(
@@ -787,7 +1112,7 @@ def build_mcp_app(
     )
     mcp_app = mcp_server.streamable_http_app(
         streamable_http_path=MCP_PATH,
-        stateless_http=False,
+        stateless_http=True,
         max_request_body_size=MAX_MCP_REQUEST_BODY_SIZE,
         transport_security=transport_security,
     )

@@ -48,6 +48,13 @@ All **four** variables are required. If any one is absent or invalid, the server
 | `PUBLIC_URL` | Base URL of the `rctl` server (must be `https://` for non-loopback; no query/fragment/credentials) | `https://your-tunnel.example.com` |
 | `MCP_ALLOWED_EMAILS` | Comma-separated allowlist of verified Google emails allowed to execute commands (no wildcards) | `alice@example.com,bob@example.com` |
 
+Optional variables for cross-restart persistence (e.g. ChatGPT/Gemini on Colab):
+
+| Variable | Description | Example |
+| :--- | :--- | :--- |
+| `MCP_STATE_PATH` | File or directory path on Google Drive/persistent disk to store registered clients and revoked token-pair IDs (`0o600`, no raw bearer tokens saved). Safely skipped with a warning if `/content/drive` is not mounted yet. | `/content/drive/MyDrive/rctl/mcp_oauth.json` |
+| `MCP_OAUTH_SECRET` | Optional dedicated secret for signing stateless OAuth tokens and client IDs. Defaults to an HKDF-SHA256 key derived from `GOOGLE_OAUTH_CLIENT_SECRET` + `AUTH_TOKEN`. Rotating it invalidates all existing MCP clients and tokens. | *(generate with `scripts/generate_auth_token.py`)* |
+
 Configure these in the same secret source as your server runtime:
 - **Local:** Environment variables or your trusted `.env` file (`chmod 600 .env` on Linux/macOS). Note: do not mix `GOOGLE_OAUTH_CLIENT_SECRET` from `os.environ` with `GOOGLE_OAUTH_CLIENT_ID`, `PUBLIC_URL`, or `MCP_ALLOWED_EMAILS` from `.env`.
 - **Kaggle:** Kaggle Secrets (`UserSecretsClient`). Dataset fallback (`rctl-secrets.json`) is only used when `GOOGLE_OAUTH_CLIENT_SECRET` and allowlist vars are not already loaded from env/Kaggle Secrets.
@@ -114,7 +121,7 @@ The client will automatically:
 
 - Always keep a **named** Cloudflare tunnel (`CF_TUNNEL_TOKEN`) when using Google OAuth so `PUBLIC_URL` and Google's registered `/oauth/callback` URL remain stable.
 - `MCP_ALLOWED_EMAILS` is mandatory and rejects wildcards (`*`); unauthorized Google accounts receive HTTP `403` and never receive an authorization code.
-- Auth codes (`120s`), access tokens (`1h`), and refresh tokens (`7d`) are stored only as SHA-256 hashes in memory, with single-use auth codes, refresh-token rotation, and pair revocation via `/revoke`.
+- Access tokens (`1h`) and refresh tokens (`30d`) are stateless `HS256` JWTs paired with signed `client_id` / HMAC-derived `client_secret` and `stateless_http=True`, so ChatGPT/Gemini stay connected across Colab restarts as long as secrets remain unchanged. Email removal from `MCP_ALLOWED_EMAILS` revokes access immediately; setting `MCP_STATE_PATH` persists `/revoke` and refresh-token rotation across restarts without writing raw bearer tokens to disk.
 - All MCP tool executions reuse `rctl_server`'s hardened `Task` runner (scrubbed env, process-tree timeout kills, `0o600` task files, output size caps, and exit-code preservation).
 - DNS rebinding protection allows only `PUBLIC_URL`'s host and loopback hosts on `/mcp`.
 

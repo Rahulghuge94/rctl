@@ -145,6 +145,7 @@ For production or shared environments, use a strong token and avoid exposing the
 1. Install extras: `pip install "dismantlelab-rctl[server,mcp]"`
 2. Register `https://<your-public-domain>/oauth/callback` as an Authorized Redirect URI on a Google Cloud OAuth 2.0 Web Client.
 3. Set all four required variables: `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `PUBLIC_URL`, and `MCP_ALLOWED_EMAILS` (comma-separated verified emails).
+4. Optional persistence across Colab/server restarts: set `MCP_STATE_PATH` to a Google Drive/persistent directory or file (e.g., `/content/drive/MyDrive/rctl/mcp_oauth.json`) to persist clients and revocations (no raw bearer tokens written to disk). Even without `MCP_STATE_PATH`, stateless signed OAuth tokens/client IDs and `stateless_http=True` keep clients connected across restarts as long as your secrets stay the same (optionally set `MCP_OAUTH_SECRET`).
 
 If any required variable is missing (or `[mcp]` dependencies are not installed), MCP setup is **skipped automatically** and the `X-Auth-Token` REST server starts normally. See [.agents/skills/rctl-mcp-setup/SKILL.md](.agents/skills/rctl-mcp-setup/SKILL.md) for the full setup recipe.
 

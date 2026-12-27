@@ -611,7 +611,8 @@ class McpOAuthIntegrationTests(unittest.TestCase):
                     },
                 },
             )
-            headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
+            if "mcp-session-id" in init.headers:
+                headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
             client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
 
             heredoc = "cat << 'EOF' > /tmp/app.py\r\n" + ("print('hello world')\r\n" * 400) + "EOF\r\n"
@@ -745,7 +746,8 @@ class McpOAuthIntegrationTests(unittest.TestCase):
                     },
                 },
             )
-            headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
+            if "mcp-session-id" in init.headers:
+                headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
             client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
 
             r_logs = client.post(
@@ -789,6 +791,199 @@ class McpOAuthIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(r_miss.status_code, 200)
             self.assertIn("File not found", r_miss.text)
+
+    def test_oauth_survives_full_server_restart_with_drive_state_and_stateless_mode(self):
+        from starlette.testclient import TestClient
+
+        last_nonce = {"value": ""}
+
+        async def fake_exchange(code: str) -> str:
+            return self._sign_google_id_token(nonce=last_nonce["value"])
+
+        async def fake_poll(task_id: str, wait: float):
+            return {"completed": True, "exit_code": 0, "stdout": "ok\n", "stderr": "", "cwd": "/content"}
+
+        def make_app(cfg_override, auth_tok="server-auth-token-0123456789abcdef"):
+            app, _ = rctl_mcp.build_mcp_app(
+                cfg_override,
+                start_task_fn=lambda cmd: "11111111-1111-4111-8111-111111111111",
+                get_task_fn=fake_poll,
+                auth_token=auth_tok,
+                jwks_client=self._fake_jwks_client(),
+                token_exchange_fn=fake_exchange,
+            )
+            return app
+
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "chatgpt", "version": "1.0"},
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as drive_dir:
+            base_cfg = {
+                "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+                "GOOGLE_OAUTH_CLIENT_SECRET": "google-client-secret",
+                "PUBLIC_URL": "https://rctl.example.com",
+                "MCP_ALLOWED_EMAILS": "admin@example.com",
+                "MCP_STATE_PATH": drive_dir,
+            }
+
+            # Session 1: register confidential client & obtain tokens.
+            with TestClient(make_app(base_cfg), base_url="https://rctl.example.com") as c1:
+                reg = c1.post(
+                    "/register",
+                    json={
+                        "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "client_secret_post",
+                    },
+                )
+                self.assertEqual(reg.status_code, 201, reg.text)
+                cid = reg.json()["client_id"]
+                csec = reg.json()["client_secret"]
+                self.assertTrue(cid.startswith("rctl_c1."))
+
+                verifier, challenge = _pkce_pair()
+                auth_r = c1.get(
+                    "/authorize",
+                    params={
+                        "response_type": "code",
+                        "client_id": cid,
+                        "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                    },
+                    follow_redirects=False,
+                )
+                gp = parse_qs(urlparse(auth_r.headers["location"]).query)
+                last_nonce["value"] = gp["nonce"][0]
+                cb = c1.get(
+                    "/oauth/callback",
+                    params={"code": "g-ok", "state": gp["state"][0]},
+                    follow_redirects=False,
+                )
+                mcp_code = parse_qs(urlparse(cb.headers["location"]).query)["code"][0]
+                tok = c1.post(
+                    "/token",
+                    data={
+                        "grant_type": "authorization_code",
+                        "code": mcp_code,
+                        "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+                        "client_id": cid,
+                        "client_secret": csec,
+                        "code_verifier": verifier,
+                    },
+                )
+                self.assertEqual(tok.status_code, 200, tok.text)
+                access_1 = tok.json()["access_token"]
+                refresh_1 = tok.json()["refresh_token"]
+
+            state_file = Path(drive_dir, "mcp_oauth.json")
+            self.assertTrue(state_file.is_file())
+            raw_state = state_file.read_text(encoding="utf-8")
+            self.assertNotIn(access_1, raw_state)
+            self.assertNotIn(refresh_1, raw_state)
+
+            # Session 2: fresh server instance with Drive state -> old token & refresh still work.
+            with TestClient(make_app(base_cfg), base_url="https://rctl.example.com") as c2:
+                ok_mcp = c2.post(
+                    "/mcp",
+                    headers={
+                        "Authorization": f"Bearer {access_1}",
+                        "Accept": "application/json, text/event-stream",
+                    },
+                    json=init_payload,
+                )
+                self.assertEqual(ok_mcp.status_code, 200, ok_mcp.text)
+
+                ref = c2.post(
+                    "/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_1,
+                        "client_id": cid,
+                        "client_secret": csec,
+                    },
+                )
+                self.assertEqual(ref.status_code, 200, ref.text)
+                access_2 = ref.json()["access_token"]
+                refresh_2 = ref.json()["refresh_token"]
+
+            # Session 3: revoked pair from Session 2 stays revoked across restart!
+            with TestClient(make_app(base_cfg), base_url="https://rctl.example.com") as c3:
+                old_access = c3.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {access_1}", "Accept": "application/json, text/event-stream"},
+                    json=init_payload,
+                )
+                self.assertEqual(old_access.status_code, 401)
+                old_ref = c3.post(
+                    "/token",
+                    data={"grant_type": "refresh_token", "refresh_token": refresh_1, "client_id": cid, "client_secret": csec},
+                )
+                self.assertEqual(old_ref.status_code, 400)
+                new_access = c3.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {access_2}", "Accept": "application/json, text/event-stream"},
+                    json=init_payload,
+                )
+                self.assertEqual(new_access.status_code, 200)
+
+            # Session 4: pure stateless (no MCP_STATE_PATH) still accepts valid signed tokens & client_id.
+            stateless_cfg = {k: v for k, v in base_cfg.items() if k != "MCP_STATE_PATH"}
+            with TestClient(make_app(stateless_cfg), base_url="https://rctl.example.com") as c4:
+                ok_sl = c4.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {access_2}", "Accept": "application/json, text/event-stream"},
+                    json=init_payload,
+                )
+                self.assertEqual(ok_sl.status_code, 200)
+                ref_sl = c4.post(
+                    "/token",
+                    data={"grant_type": "refresh_token", "refresh_token": refresh_2, "client_id": cid, "client_secret": csec},
+                )
+                self.assertEqual(ref_sl.status_code, 200)
+
+            # Session 5: rotating auth_token invalidates previous tokens & clients.
+            with TestClient(make_app(stateless_cfg, auth_tok="rotated-auth-token-0123456789abcd"), base_url="https://rctl.example.com") as c5:
+                bad_rot = c5.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {access_2}", "Accept": "application/json, text/event-stream"},
+                    json=init_payload,
+                )
+                self.assertEqual(bad_rot.status_code, 401)
+
+            # Session 6: removing email from MCP_ALLOWED_EMAILS immediately revokes access.
+            revoked_allow = {**stateless_cfg, "MCP_ALLOWED_EMAILS": "other@example.com"}
+            with TestClient(make_app(revoked_allow), base_url="https://rctl.example.com") as c6:
+                bad_email = c6.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {access_2}", "Accept": "application/json, text/event-stream"},
+                    json=init_payload,
+                )
+                self.assertEqual(bad_email.status_code, 401)
+
+    def test_resolve_state_file_path_guards_unmounted_drive_and_symlink(self):
+        with mock.patch.object(rctl_mcp.sys, "platform", "linux"), mock.patch.object(
+            rctl_mcp.os.path, "ismount", return_value=False
+        ):
+            self.assertIsNone(rctl_mcp._resolve_state_file_path("/content/drive/MyDrive/rctl/mcp_oauth.json"))
+
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(
+                rctl_mcp._resolve_state_file_path(td),
+                Path(td) / "mcp_oauth.json",
+            )
+            fake_link = Path(td) / "link.json"
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                self.assertIsNone(rctl_mcp._resolve_state_file_path(str(fake_link)))
 
 
 if __name__ == "__main__":

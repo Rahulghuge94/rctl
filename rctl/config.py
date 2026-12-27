@@ -337,12 +337,17 @@ def load_server_config() -> Dict[str, str]:
 
 def load_mcp_config() -> Dict[str, str]:
     """Load Google OAuth settings required to enable the optional MCP server."""
-    keys = (
+    required_keys = (
         "GOOGLE_OAUTH_CLIENT_ID",
         "GOOGLE_OAUTH_CLIENT_SECRET",
         "PUBLIC_URL",
         "MCP_ALLOWED_EMAILS",
     )
+    optional_keys = (
+        "MCP_STATE_PATH",
+        "MCP_OAUTH_SECRET",
+    )
+    keys = (*required_keys, *optional_keys)
     runtime_env = get_runtime_env()
 
     if runtime_env == "kaggle":
@@ -353,7 +358,11 @@ def load_mcp_config() -> Dict[str, str]:
             secrets_client = UserSecretsClient()
             for key in keys:
                 if not values[key]:
-                    values[key] = (secrets_client.get_secret(key) or "").strip()
+                    try:
+                        values[key] = (secrets_client.get_secret(key) or "").strip()
+                    except Exception:
+                        if key in required_keys:
+                            raise
         except Exception as exc:
             print(
                 f"Warning: failed to load MCP OAuth Kaggle Secrets ({type(exc).__name__}).",
@@ -374,7 +383,11 @@ def load_mcp_config() -> Dict[str, str]:
 
             for key in keys:
                 if not values[key]:
-                    values[key] = (userdata.get(key) or "").strip()
+                    try:
+                        values[key] = (userdata.get(key) or "").strip()
+                    except Exception:
+                        # Optional secrets raise SecretNotFoundError when unset in Colab.
+                        pass
         except Exception as exc:
             print(
                 f"Warning: failed to load MCP OAuth Colab Secrets ({type(exc).__name__}).",
@@ -387,7 +400,7 @@ def load_mcp_config() -> Dict[str, str]:
     env_values = {k: os.environ.get(k, "").strip() for k in keys}
     if env_values["GOOGLE_OAUTH_CLIENT_SECRET"]:
         # Avoid mixing env client secret with lower-trust .env allowlist, client ID, or redirect URL.
-        for key in ("GOOGLE_OAUTH_CLIENT_ID", "PUBLIC_URL", "MCP_ALLOWED_EMAILS"):
+        for key in ("GOOGLE_OAUTH_CLIENT_ID", "PUBLIC_URL", "MCP_ALLOWED_EMAILS", "MCP_STATE_PATH", "MCP_OAUTH_SECRET"):
             if not env_values[key] and parsed.get(key, "").strip():
                 print(
                     f"Warning: ignoring {key} from .env because GOOGLE_OAUTH_CLIENT_SECRET "
